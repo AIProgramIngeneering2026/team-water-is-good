@@ -5,6 +5,7 @@
         <Nullable>enable</Nullable>
     </PropertyGroup>
     <ItemGroup>
+        <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.0"/>
         <ProjectReference Include="../Application/NVKDrive.Application.csproj"/>
         <ProjectReference Include="../Domain/NVKDrive.Domain.csproj"/>
     </ItemGroup>
