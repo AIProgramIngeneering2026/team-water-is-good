@@ -68,8 +68,6 @@ Created → Processing → Confirmed → Completed
 dotnet test NVKDrive.sln
 ```
 
-Согласованные контракты ядра описаны в [docs/p3-core.md](docs/p3-core.md).
-
 Сервис строится по схеме `request → Job → Dispatcher → Registry → Tool → ToolResult`:
 
 - API получает команду пользователя и создаёт или изменяет `BookingJob`;

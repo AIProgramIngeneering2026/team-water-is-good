@@ -1,5 +1,7 @@
+using NVKDrive.Application.Bookings;
 using NVKDrive.Application.Storage;
 using NVKDrive.Application.Tools;
+using NVKDrive.Application.Trips;
 using NVKDrive.Domain.Bookings;
 
 namespace NVKDrive.Application.Dispatching;
@@ -13,11 +15,19 @@ public sealed class Dispatcher(
     private readonly Guid workerId = Guid.NewGuid();
     private readonly TimeSpan leaseDuration = ValidateDuration(leaseDuration);
 
-    public BookingJob? ReadJob(Guid jobId)
-    {
-        ExpireJob(jobId);
-        return store.FindJob(jobId);
-    }
+    public BookingJob? GetJob(Guid jobId) => store.FindJob(jobId);
+
+    public ToolError? ExpireJob(Guid jobId) =>
+        store.UpdateJob(jobId, job => job.ExpireLease(timeProvider.GetUtcNow()).ToToolError());
+
+    public Task<ToolResult<TResult>> DispatchAsync<TCommand, TResult>(
+        string operation, TCommand command, Guid? userId = null, CancellationToken cancellationToken = default) =>
+        DispatchCoreAsync<TCommand, TResult>(operation, null, null, command, userId, cancellationToken);
+
+    public Task<ToolResult<TResult>> DispatchBookingAsync<TCommand, TResult>(
+        string operation, Guid jobId, TCommand command, Guid? userId,
+        CancellationToken cancellationToken = default) =>
+        DispatchCoreAsync<TCommand, TResult>(operation, null, jobId, command, userId, cancellationToken);
 
     public Task<ToolResult<TResult>> DispatchAsync<TCommand, TResult>(
         string operation,
@@ -44,7 +54,7 @@ public sealed class Dispatcher(
 
     private async Task<ToolResult<TResult>> DispatchCoreAsync<TCommand, TResult>(
         string operation,
-        Guid tripId,
+        Guid? suppliedTripId,
         Guid? jobId,
         TCommand command,
         Guid? userId,
@@ -56,6 +66,10 @@ public sealed class Dispatcher(
             return new ToolResult<TResult>.Failure(unknown.Error);
 
         var factory = ((ToolResult<Func<IToolSession, ITool<TCommand, TResult>>>.Success)registration).Value;
+        var routeError = ResolveTrip(command, jobId.HasValue, suppliedTripId, out var tripId);
+        if (routeError is not null)
+            return routeError.ToFailure<TResult>();
+
         var leaseToken = jobId.HasValue ? Guid.NewGuid().ToString("N") : null;
         if (jobId is Guid id)
         {
@@ -75,8 +89,12 @@ public sealed class Dispatcher(
         // A trip session can wait behind an earlier operation on the same trip.
         // Check the lease again before invoking Tool.
         cancellationToken.ThrowIfCancellationRequested();
-        if (jobId is Guid claimedId && ReadJob(claimedId)?.Lease?.Token != leaseToken)
-            return ToolErrorExtensions.ExpiredLease().ToFailure<TResult>();
+        if (jobId is Guid claimedId)
+        {
+            ExpireJob(claimedId);
+            if (GetJob(claimedId)?.Lease?.Token != leaseToken)
+                return ToolErrorExtensions.ExpiredLease().ToFailure<TResult>();
+        }
 
         cancellationToken.ThrowIfCancellationRequested();
         var result = await ExecuteToolAsync(factory, session, command, context, cancellationToken);
@@ -132,9 +150,52 @@ public sealed class Dispatcher(
         }
     }
 
-    private void ExpireJob(Guid jobId)
+    private ToolError? ResolveTrip<TCommand>(TCommand command, bool claimsJob, Guid? suppliedTripId, out Guid tripId)
     {
-        store.UpdateJob(jobId, job => job.ExpireLease(timeProvider.GetUtcNow()).ToToolError());
+        tripId = suppliedTripId.GetValueOrDefault();
+        switch (command)
+        {
+            case BookingCommand booking:
+                if (!Enum.IsDefined(booking.Operation))
+                    return ToolErrorExtensions.InvalidParameter("operation", "Unknown booking operation");
+
+                var isCreate = booking.Operation == BookingOperation.Create;
+                if (claimsJob != isCreate)
+                    return ToolErrorExtensions.InvalidParameter("operation", "Only booking creation must claim a job");
+
+                if (isCreate)
+                {
+                    tripId = booking.TripId;
+                    break;
+                }
+
+                if (booking.BookingId is not Guid bookingId || bookingId == Guid.Empty)
+                    return ToolErrorExtensions.InvalidParameter("bookingId", "A booking identifier is required");
+
+                var existingBooking = store.FindBooking(bookingId);
+                if (existingBooking is null)
+                    return new ToolError("BOOKING_NOT_FOUND", "The booking does not exist", "bookingId");
+
+                tripId = existingBooking.TripId;
+                break;
+
+            case TripCompletionCommand completion:
+                if (claimsJob)
+                    return ToolErrorExtensions.InvalidParameter("operation", "Trip completion cannot claim a job");
+
+                tripId = completion.TripId;
+                break;
+
+            default:
+                if (suppliedTripId is null)
+                    return ToolErrorExtensions.InvalidParameter("tripId", "A trip identifier is required");
+                break;
+        }
+
+        if (suppliedTripId is Guid suppliedId && suppliedId != Guid.Empty && suppliedId != tripId)
+            return ToolErrorExtensions.InvalidParameter("tripId", "The trip identifier does not match the command");
+
+        return null;
     }
 
     private static TimeSpan ValidateDuration(TimeSpan duration)

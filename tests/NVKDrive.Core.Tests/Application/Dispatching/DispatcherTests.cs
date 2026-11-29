@@ -1,3 +1,4 @@
+using NVKDrive.Application.Bookings;
 using NVKDrive.Application.Dispatching;
 using NVKDrive.Application.Tools;
 using NVKDrive.Domain.Bookings;
@@ -31,7 +32,7 @@ public sealed class DispatcherTests
         var result = await DispatchBookingAsync();
 
         Assert.Equal("UNKNOWN_OPERATION", ErrorOf(result).Code);
-        Assert.Equal(BookingJobStatus.Created, dispatcher.ReadJob(jobId)?.Status);
+        Assert.Equal(BookingJobStatus.Created, dispatcher.GetJob(jobId)?.Status);
     }
 
     [Fact]
@@ -49,7 +50,7 @@ public sealed class DispatcherTests
         var result = await dispatcher.DispatchAsync<string, string>(Operation, tripId, "command");
 
         Assert.Equal("command", Assert.IsType<ToolResult<string>.Success>(result).Value);
-        Assert.Equal(BookingJobStatus.Created, dispatcher.ReadJob(jobId)?.Status);
+        Assert.Equal(BookingJobStatus.Created, dispatcher.GetJob(jobId)?.Status);
     }
 
     [Fact]
@@ -71,7 +72,7 @@ public sealed class DispatcherTests
         try
         {
             await started.Task.WaitAsync(timeout.Token);
-            Assert.Equal(BookingJobStatus.Processing, dispatcher.ReadJob(jobId)?.Status);
+            Assert.Equal(BookingJobStatus.Processing, dispatcher.GetJob(jobId)?.Status);
             var duplicate = await DispatchBookingAsync(timeout.Token);
             Assert.Equal("JOB_ALREADY_PROCESSING", ErrorOf(duplicate).Code);
         }
@@ -82,7 +83,7 @@ public sealed class DispatcherTests
 
         Assert.IsType<ToolResult<string>.Success>(await first);
         Assert.Equal(1, calls);
-        Assert.Equal(BookingJobStatus.Confirmed, dispatcher.ReadJob(jobId)?.Status);
+        Assert.Equal(BookingJobStatus.Confirmed, dispatcher.GetJob(jobId)?.Status);
     }
 
     [Fact]
@@ -96,8 +97,8 @@ public sealed class DispatcherTests
         var error = ErrorOf(result);
         Assert.Equal("TOOL_EXECUTION_FAILED", error.Code);
         Assert.DoesNotContain("private details", error.Message);
-        Assert.Equal(BookingJobStatus.Failed, dispatcher.ReadJob(jobId)?.Status);
-        Assert.Equal(new BookingJobError(error.Code, error.Message, error.Field), dispatcher.ReadJob(jobId)?.Error);
+        Assert.Equal(BookingJobStatus.Failed, dispatcher.GetJob(jobId)?.Status);
+        Assert.Equal(new BookingJobError(error.Code, error.Message, error.Field), dispatcher.GetJob(jobId)?.Error);
         await AssertNoBookingAsync(bookingId);
     }
 
@@ -125,10 +126,47 @@ public sealed class DispatcherTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => DispatchBookingAsync(cancellation.Token));
 
         await AssertNoBookingAsync(bookingId);
-        Assert.Equal(BookingJobStatus.Processing, dispatcher.ReadJob(jobId)?.Status);
+        Assert.Equal(BookingJobStatus.Processing, dispatcher.GetJob(jobId)?.Status);
         clock.Advance(LeaseDuration);
-        Assert.Equal(BookingJobStatus.Failed, dispatcher.ReadJob(jobId)?.Status);
-        Assert.Equal("PROCESSING_INTERRUPTED", dispatcher.ReadJob(jobId)?.Error?.Code);
+        Assert.Equal(BookingJobStatus.Processing, dispatcher.GetJob(jobId)?.Status);
+        Assert.Null(dispatcher.ExpireJob(jobId));
+        Assert.Equal(BookingJobStatus.Failed, dispatcher.GetJob(jobId)?.Status);
+        Assert.Equal("PROCESSING_INTERRUPTED", dispatcher.GetJob(jobId)?.Error?.Code);
+    }
+
+    [Fact]
+    public async Task Booking_does_not_wait_for_another_trips_session()
+    {
+        registry.Register<BookingCommand, BookingResult>("booking", session => new BookingTool(session));
+        await using var otherSession = await store.BeginAsync(Guid.NewGuid(), CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var result = await dispatcher.DispatchBookingAsync<BookingCommand, BookingResult>(
+            "booking", jobId, new(BookingOperation.Create, tripId, null, 1, false), passengerId, timeout.Token);
+
+        Assert.IsType<ToolResult<BookingResult>.Success>(result);
+        Assert.Equal(BookingJobStatus.Confirmed, dispatcher.GetJob(jobId)?.Status);
+    }
+
+    [Fact]
+    public async Task Successful_dispatch_overrides_a_conflicting_staged_job()
+    {
+        var bookingId = Guid.NewGuid();
+        registry.Register<string, string>(Operation, session => new TestTool((_, context, _) =>
+        {
+            var job = session.FindJob(jobId)!;
+            var error = job.Fail(context.LeaseToken!, clock.GetUtcNow(), new BookingJobError("TEST", "Staged error"));
+            if (error is not null)
+                throw new InvalidOperationException(error.Message);
+
+            session.Save(job);
+            session.Save(new Booking(bookingId, tripId, jobId, passengerId, 1));
+            return Task.FromResult<ToolResult<string>>(new ToolResult<string>.Success("done"));
+        }));
+
+        Assert.IsType<ToolResult<string>.Success>(await DispatchBookingAsync());
+        Assert.Equal(BookingJobStatus.Confirmed, dispatcher.GetJob(jobId)?.Status);
+        Assert.Equal(jobId, store.FindBooking(bookingId)?.JobId);
     }
 
     private Task<ToolResult<string>> DispatchBookingAsync(CancellationToken cancellationToken = default)

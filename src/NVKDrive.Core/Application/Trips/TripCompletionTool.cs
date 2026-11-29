@@ -8,6 +8,8 @@ namespace NVKDrive.Application.Trips;
 public sealed class TripCompletionTool(IToolSession session, TimeProvider timeProvider)
     : ITool<TripCompletionCommand, TripCompletionResult>
 {
+    private static readonly TimeSpan AutomaticCompletionDelay = TimeSpan.FromHours(2);
+
     public Task<ToolResult<TripCompletionResult>> ExecuteAsync(
         TripCompletionCommand command,
         ToolContext context,
@@ -48,11 +50,11 @@ public sealed class TripCompletionTool(IToolSession session, TimeProvider timePr
         var now = timeProvider.GetUtcNow();
         if (!isManual)
         {
-            var tripTime = trip.ArrivalTime ?? trip.DepartureTime
-                ?? throw new InvalidOperationException("The trip has no arrival or departure time");
-            if (now - tripTime < TimeSpan.FromHours(2))
-                return Fail("COMPLETION_TIME_NOT_REACHED", "The automatic completion time has not been reached",
-                    "tripId");
+            if ((trip.ArrivalTime ?? trip.DepartureTime) is not DateTimeOffset tripTime)
+                return Fail("TIME_REQUIRED", "The trip has no arrival or departure time", "tripId");
+
+            if (now - tripTime < AutomaticCompletionDelay)
+                return Fail("COMPLETION_TIME_NOT_REACHED", "The automatic completion time has not been reached", "tripId");
         }
 
         var confirmedBookings = session.GetBookings(trip.Id)

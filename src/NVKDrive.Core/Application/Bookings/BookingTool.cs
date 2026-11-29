@@ -81,6 +81,9 @@ public sealed class BookingTool(IToolSession session) : ITool<BookingCommand, Bo
         if (booking is null)
             return Fail("BOOKING_NOT_FOUND", "The booking does not exist", "bookingId");
 
+        if (command.TripId != Guid.Empty && command.TripId != booking.TripId)
+            return InvalidParameter("tripId", "The trip identifier does not match the booking");
+
         var trip = session.FindTrip(booking.TripId);
         if (trip is null)
             return Fail("TRIP_NOT_FOUND", "The trip does not exist", "tripId");

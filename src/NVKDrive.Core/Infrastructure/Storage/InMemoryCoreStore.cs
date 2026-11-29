@@ -8,7 +8,7 @@ namespace NVKDrive.Infrastructure.Storage;
 public sealed class InMemoryCoreStore : ICoreStore
 {
     private readonly object sync = new();
-    private readonly SemaphoreSlim sessionGate = new(1);
+    private readonly Dictionary<Guid, SemaphoreSlim> sessionGates = new();
     private readonly Dictionary<Guid, Trip> trips;
     private readonly Dictionary<Guid, Booking> bookings = new();
     private readonly Dictionary<Guid, BookingJob> jobs;
@@ -43,11 +43,23 @@ public sealed class InMemoryCoreStore : ICoreStore
         }
     }
 
+    public Booking? FindBooking(Guid bookingId)
+    {
+        lock (sync)
+            return bookings.GetValueOrDefault(bookingId);
+    }
+
     public async ValueTask<IToolTransaction> BeginAsync(Guid tripId, CancellationToken cancellationToken)
     {
-        // A single gate also covers commands that find the trip by booking ID.
-        await sessionGate.WaitAsync(cancellationToken);
-        return new Session(this);
+        SemaphoreSlim gate;
+        lock (sync)
+        {
+            if (!sessionGates.TryGetValue(tripId, out gate!))
+                sessionGates.Add(tripId, gate = new SemaphoreSlim(1));
+        }
+
+        await gate.WaitAsync(cancellationToken);
+        return new Session(this, tripId, gate);
     }
 
     private static ToolError JobNotFound()
@@ -55,7 +67,7 @@ public sealed class InMemoryCoreStore : ICoreStore
         return new ToolError("JOB_NOT_FOUND", "Booking job was not found.", "jobId");
     }
 
-    private sealed class Session(InMemoryCoreStore store) : IToolTransaction
+    private sealed class Session(InMemoryCoreStore store, Guid sessionTripId, SemaphoreSlim gate) : IToolTransaction
     {
         private readonly Dictionary<Guid, Trip> trips = new();
         private readonly Dictionary<Guid, Booking> bookings = new();
@@ -65,13 +77,12 @@ public sealed class InMemoryCoreStore : ICoreStore
 
         public Trip? FindTrip(Guid tripId)
         {
-            return trips.GetValueOrDefault(tripId) ?? store.trips.GetValueOrDefault(tripId);
+            lock (store.sync)
+                return trips.GetValueOrDefault(tripId) ?? store.trips.GetValueOrDefault(tripId);
         }
 
-        public Booking? FindBooking(Guid bookingId)
-        {
-            return bookings.GetValueOrDefault(bookingId) ?? store.bookings.GetValueOrDefault(bookingId);
-        }
+        public Booking? FindBooking(Guid bookingId) =>
+            bookings.GetValueOrDefault(bookingId) ?? store.FindBooking(bookingId);
 
         public BookingJob? FindJob(Guid jobId)
         {
@@ -80,24 +91,33 @@ public sealed class InMemoryCoreStore : ICoreStore
 
         public IEnumerable<Booking> GetBookings(Guid tripId)
         {
-            return bookings.Values.Concat(store.bookings.Values.Where(booking => !bookings.ContainsKey(booking.Id)))
-                .Where(booking => booking.TripId == tripId)
-                .ToArray();
+            lock (store.sync)
+                return bookings.Values.Concat(store.bookings.Values.Where(booking => !bookings.ContainsKey(booking.Id)))
+                    .Where(booking => booking.TripId == tripId)
+                    .ToArray();
         }
 
         public void Save(Trip trip)
         {
+            EnsureTripScope(trip.Id);
             trips[trip.Id] = trip;
         }
 
         public void Save(Booking booking)
         {
+            EnsureTripScope(booking.TripId);
             bookings[booking.Id] = booking;
         }
 
         public void Save(BookingJob job)
         {
             jobs[job.Id] = job.Copy();
+        }
+
+        private void EnsureTripScope(Guid tripId)
+        {
+            if (tripId != sessionTripId)
+                throw new InvalidOperationException("The session can only write to its own trip.");
         }
 
         public ToolError? Commit(Guid? jobId = null, Func<BookingJob, ToolError?>? update = null)
@@ -118,6 +138,7 @@ public sealed class InMemoryCoreStore : ICoreStore
                     if (error is not null)
                         return error;
 
+                    // The dispatcher owns the transition for its claimed job.
                     jobs[claimedId] = job.Copy();
                 }
 
@@ -138,7 +159,7 @@ public sealed class InMemoryCoreStore : ICoreStore
             if (!disposed)
             {
                 disposed = true;
-                store.sessionGate.Release();
+                gate.Release();
             }
 
             return ValueTask.CompletedTask;

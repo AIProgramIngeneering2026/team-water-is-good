@@ -18,17 +18,16 @@ public sealed class CoreFlowTests
     {
         var job = new BookingJob(Guid.NewGuid());
         var (store, dispatcher) = CreateCore(job);
-        Assert.Equal(BookingJobStatus.Created, dispatcher.ReadJob(job.Id)!.Status);
+        Assert.Equal(BookingJobStatus.Created, dispatcher.GetJob(job.Id)!.Status);
 
         var booked = Assert.IsType<ToolResult<BookingResult>.Success>(await Book(dispatcher, job, 1));
         Assert.Equal(1, booked.Value.RemainingSeats);
-        Assert.Equal(BookingJobStatus.Confirmed, dispatcher.ReadJob(job.Id)!.Status);
+        Assert.Equal(BookingJobStatus.Confirmed, dispatcher.GetJob(job.Id)!.Status);
 
         var completion = await dispatcher.DispatchAsync<TripCompletionCommand, TripCompletionResult>(
-            "trip-completion", trip.Id, new TripCompletionCommand(trip.Id, CompletionReason.Manual), trip.DriverId);
-        Assert.Equal(1,
-            Assert.IsType<ToolResult<TripCompletionResult>.Success>(completion).Value.CompletedBookingsCount);
-        Assert.Equal(BookingJobStatus.Completed, dispatcher.ReadJob(job.Id)!.Status);
+            "trip-completion", new(trip.Id, CompletionReason.Manual), trip.DriverId);
+        Assert.Equal(1, Assert.IsType<ToolResult<TripCompletionResult>.Success>(completion).Value.CompletedBookingsCount);
+        Assert.Equal(BookingJobStatus.Completed, dispatcher.GetJob(job.Id)!.Status);
         await using var session = await store.BeginAsync(trip.Id, CancellationToken.None);
         Assert.Equal(TripStatus.Completed, session.FindTrip(trip.Id)!.Status);
         Assert.Equal(BookingJobStatus.Completed, session.FindBooking(booked.Value.BookingId)!.Status);
@@ -62,24 +61,57 @@ public sealed class CoreFlowTests
         var booking = Assert.IsType<ToolResult<BookingResult>.Success>(await Book(dispatcher, job, 2)).Value;
         var cancel = new BookingCommand(BookingOperation.CancelByPassenger, Guid.Empty, booking.BookingId, null, null);
 
-        var first = await dispatcher.DispatchAsync<BookingCommand, BookingResult>("booking", Guid.Empty, cancel,
-            passenger);
-        var second =
-            await dispatcher.DispatchAsync<BookingCommand, BookingResult>("booking", Guid.Empty, cancel, passenger);
+        var first = await dispatcher.DispatchAsync<BookingCommand, BookingResult>("booking", cancel, passenger);
+        var second = await dispatcher.DispatchAsync<BookingCommand, BookingResult>("booking", cancel, passenger);
 
         Assert.Equal(2, Assert.IsType<ToolResult<BookingResult>.Success>(first).Value.RemainingSeats);
         Assert.Equal("INVALID_BOOKING_STATE", Assert.IsType<ToolResult<BookingResult>.Failure>(second).Error.Code);
-        Assert.Equal(BookingJobStatus.CancelledByPassenger, dispatcher.ReadJob(job.Id)!.Status);
+        Assert.Equal(BookingJobStatus.CancelledByPassenger, dispatcher.GetJob(job.Id)!.Status);
         await using var session = await store.BeginAsync(trip.Id, CancellationToken.None);
         Assert.Equal(2, session.FindTrip(trip.Id)!.RemainingSeats);
     }
 
-    private Task<ToolResult<BookingResult>> Book(Dispatcher dispatcher, BookingJob job, int seats)
+    [Fact]
+    public async Task Cancellation_cannot_claim_another_job()
     {
-        return dispatcher.DispatchBookingAsync<BookingCommand, BookingResult>(
-            "booking", trip.Id, job.Id, new BookingCommand(BookingOperation.Create, trip.Id, null, seats, seats > 1),
-            passenger);
+        var bookedJob = new BookingJob(Guid.NewGuid());
+        var unrelatedJob = new BookingJob(Guid.NewGuid());
+        var (store, dispatcher) = CreateCore(bookedJob, unrelatedJob);
+        var booking = Assert.IsType<ToolResult<BookingResult>.Success>(await Book(dispatcher, bookedJob, 1)).Value;
+        var cancel = new BookingCommand(BookingOperation.CancelByPassenger, Guid.Empty, booking.BookingId, null, null);
+
+        var result = await dispatcher.DispatchBookingAsync<BookingCommand, BookingResult>(
+            "booking", unrelatedJob.Id, cancel, passenger);
+
+        Assert.Equal("INVALID_PARAMETER", Assert.IsType<ToolResult<BookingResult>.Failure>(result).Error.Code);
+        Assert.Equal(BookingJobStatus.Created, dispatcher.GetJob(unrelatedJob.Id)!.Status);
+        Assert.Equal(BookingJobStatus.Confirmed, dispatcher.GetJob(bookedJob.Id)!.Status);
+        Assert.Equal(BookingJobStatus.Confirmed, store.FindBooking(booking.BookingId)!.Status);
+        await using var session = await store.BeginAsync(trip.Id, CancellationToken.None);
+        Assert.Equal(1, session.FindTrip(trip.Id)!.RemainingSeats);
     }
+
+    [Fact]
+    public async Task Automatic_completion_without_trip_times_returns_time_required()
+    {
+        var untimed = trip with { DepartureTime = null };
+        var store = new InMemoryCoreStore([untimed]);
+        var registry = new ToolRegistry();
+        registry.Register<TripCompletionCommand, TripCompletionResult>(
+            "trip-completion", session => new TripCompletionTool(session, TimeProvider.System));
+        var dispatcher = new Dispatcher(registry, store, TimeProvider.System, TimeSpan.FromMinutes(1));
+
+        var result = await dispatcher.DispatchAsync<TripCompletionCommand, TripCompletionResult>(
+            "trip-completion", new(untimed.Id, CompletionReason.Automatic));
+
+        Assert.Equal("TIME_REQUIRED", Assert.IsType<ToolResult<TripCompletionResult>.Failure>(result).Error.Code);
+        await using var session = await store.BeginAsync(untimed.Id, CancellationToken.None);
+        Assert.Equal(TripStatus.Active, session.FindTrip(untimed.Id)!.Status);
+    }
+
+    private Task<ToolResult<BookingResult>> Book(Dispatcher dispatcher, BookingJob job, int seats) =>
+        dispatcher.DispatchBookingAsync<BookingCommand, BookingResult>(
+            "booking", job.Id, new(BookingOperation.Create, trip.Id, null, seats, seats > 1), passenger);
 
     private (InMemoryCoreStore Store, Dispatcher Dispatcher) CreateCore(params BookingJob[] jobs)
     {
