@@ -1,6 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using NVKDrive.Api.Models.Requests;
 using NVKDrive.Application.Bookings;
 
 namespace NVKDrive.Api;
@@ -99,14 +99,5 @@ internal static class JobEndpoints
         return job is null
             ? ApiResponses.Error(404, "JOB_NOT_FOUND", "The booking job was not found.", "jobId")
             : ApiResponses.Snapshot(ApiResponses.Job(200, job));
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    private sealed record CreateJobRequest
-    {
-        public required string Operation { get; init; }
-        public required Guid TripId { get; init; }
-        public required int SeatCount { get; init; }
-        public required bool BookingForOthers { get; init; }
     }
 }

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using NVKDrive.Api.Models.Responses;
 using NVKDrive.Application.Bookings;
 
 namespace NVKDrive.Api;
@@ -43,21 +44,15 @@ internal static class ApiResponses
         Results.Content(response.JsonBody, "application/json", Encoding.UTF8, response.StatusCode);
 
     internal static BookingJobResponse Job(int statusCode, BookingJobView job) =>
-        Serialize(statusCode, new
-        {
+        Serialize(statusCode, new JobBody(
             job.Id,
-            Operation = "CREATE_BOOKING",
+            "CREATE_BOOKING",
             job.Status,
-            Result = job.Result is { } result
+            job.Result is { } result
                 ? result with { Status = JsonNamingPolicy.SnakeCaseUpper.ConvertName(result.Status) }
                 : null,
-            job.Error
-        });
+            job.Error));
 
     private static BookingJobResponse Serialize<T>(int status, T body) =>
         new(status, JsonSerializer.Serialize(body, JsonOptions));
-
-    private sealed record ErrorBody(string Code, string Message, string? Field, ErrorDetails? Details);
-
-    private sealed record ErrorDetails(Guid JobId);
 }
