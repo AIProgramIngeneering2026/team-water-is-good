@@ -1,0 +1,287 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Npgsql;
+
+namespace NVKDrive.Api.IntegrationTests;
+
+public sealed class BookingApiTests(BookingApiFixture fixture) : IClassFixture<BookingApiFixture>, IAsyncLifetime
+{
+    private static readonly OpenApiContract Contract = new();
+    private readonly Guid owner = Guid.NewGuid();
+    private readonly Guid trip = Guid.NewGuid();
+
+    public async Task InitializeAsync() => await SetSeatsAsync(4);
+    public Task DisposeAsync() => Task.CompletedTask;
+
+    [Fact]
+    public async Task Creation_and_result_survive_restart()
+    {
+        Assert.Equal(1, await ScalarAsync("""
+            SELECT count(*)::int FROM "__EFMigrationsHistory"
+            WHERE "MigrationId" = '20261129182214_InitialBookingSchema'
+            """));
+        var key = Guid.NewGuid();
+        var initial = await PostAsync(key);
+        var job = Expect(initial, 201);
+        Assert.Equal("CONFIRMED", job.GetProperty("status").GetString());
+        var id = JobId(job);
+        Assert.Equal(201, initial.Status);
+        Assert.Equal(initial.Body, (await GetAsync(id)).Body);
+        await fixture.RestartAsync();
+        Assert.Equal(initial, await PostAsync(key));
+        var read = await GetAsync(id);
+        Expect(read, 200);
+        Assert.Equal(initial.Body, read.Body);
+    }
+
+    [Fact]
+    public async Task Requires_jwt_and_hides_other_owners_jobs()
+    {
+        Expect(await PostAsync(Guid.NewGuid(), anonymous: true), 401, "UNAUTHORIZED");
+        Expect(await GetAsync(Guid.NewGuid(), anonymous: true), 401, "UNAUTHORIZED");
+        var id = JobId(Expect(await PostAsync(Guid.NewGuid()), 201));
+        var outsider = Guid.NewGuid();
+        var missing = await GetAsync(Guid.NewGuid(), caller: outsider);
+        Expect(missing, 404, "JOB_NOT_FOUND");
+        Assert.Equal(missing, await GetAsync(id, caller: outsider));
+    }
+
+    [Fact]
+    public async Task Rejects_status_and_invalid_seats_without_reserving_key()
+    {
+        var key = Guid.NewGuid();
+        Expect(await PostAsync(key, submittedStatus: "CONFIRMED"), 400, "VALIDATION_ERROR");
+        Expect(await PostAsync(key, seats: 0), 400, "INVALID_SEAT_COUNT");
+        Expect(await PostAsync(key, seats: -1), 400, "INVALID_SEAT_COUNT");
+        await AssertCountsAsync(0, 0, 4);
+        Expect(await PostAsync(key), 201);
+    }
+
+    [Fact]
+    public async Task Same_key_replays_one_booking_and_changed_body_conflicts()
+    {
+        var key = Guid.NewGuid();
+        var initial = await PostAsync(key);
+        var id = JobId(Expect(initial, 201));
+        Assert.Equal(initial, await PostAsync(key));
+        await AssertCountsAsync(1, 1, 3);
+        Expect(await PostAsync(key, seats: 2), 409, "IDEMPOTENCY_KEY_REUSED");
+        await AssertCountsAsync(1, 1, 3);
+        Assert.NotEqual(id, JobId(Expect(await PostAsync(key, caller: Guid.NewGuid()), 201)));
+        await AssertCountsAsync(2, 2, 2);
+        Assert.Equal(3, Expect(await GetAsync(id), 200).GetProperty("result").GetProperty("remainingSeats").GetInt32());
+    }
+
+    [Fact]
+    public async Task Created_can_resume_and_expired_processing_persists_failure()
+    {
+        var (created, createdKey) = await SeedJobAsync(processing: false);
+        Assert.Equal(created, JobId(Expect(await PostAsync(createdKey), 201)));
+        var (pending, pendingKey) = await SeedJobAsync(processing: true);
+        var progress = Expect(await PostAsync(pendingKey), 409, "JOB_IN_PROGRESS");
+        Assert.Equal(pending, progress.GetProperty("details").GetProperty("jobId").GetGuid());
+        Expect(await PostAsync(pendingKey, seats: 2), 409, "IDEMPOTENCY_KEY_REUSED");
+        await ExecuteAsync("""
+            UPDATE booking_jobs SET "LeaseExpiresAt" = now() - interval '1 second' WHERE "Id" = @job
+            """, ("job", pending));
+        await AssertFailedAsync(pending, "PROCESSING_INTERRUPTED");
+        var expired = await PostAsync(pendingKey);
+        Expect(expired, 500, "PROCESSING_INTERRUPTED");
+        Assert.Equal(expired, await PostAsync(pendingKey));
+        await AssertCountsAsync(2, 1, 3);
+    }
+
+    [Fact]
+    public async Task Business_failure_is_replayed_after_a_seat_becomes_available()
+    {
+        await SetSeatsAsync(0);
+        var key = Guid.NewGuid();
+        var rejected = await PostAsync(key);
+        var body = Expect(rejected, 409, "INSUFFICIENT_SEATS");
+        var id = body.GetProperty("details").GetProperty("jobId").GetGuid();
+        await SetSeatsAsync(1);
+        Assert.Equal(rejected, await PostAsync(key));
+        await AssertFailedAsync(id, "INSUFFICIENT_SEATS");
+        await AssertCountsAsync(1, 0, 1);
+    }
+
+    [Fact]
+    public async Task Failed_commit_rolls_back_booking_result_and_response()
+    {
+        // The deferred trigger raises at commit, once all UPDATE and INSERT statements ran.
+        await ExecuteAsync($"""
+            CREATE FUNCTION reject_test_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM booking_jobs WHERE "Id" = NEW."JobId" AND "TripId" = '{trip}') THEN
+                    RAISE EXCEPTION 'nvkdrive injected commit failure';
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_test_commit AFTER UPDATE ON idempotency_requests
+            DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW."ResponseStatus" = 201) EXECUTE FUNCTION reject_test_commit();
+            """);
+        try
+        {
+            var key = Guid.NewGuid();
+            var failure = Expect(await PostAsync(key), 500, "INTERNAL_ERROR");
+            Assert.Equal(2, failure.EnumerateObject().Count());
+            Assert.Equal("The request could not be completed.", failure.GetProperty("message").GetString());
+            Assert.Equal(1, await ScalarAsync("""
+                SELECT count(*)::int FROM booking_jobs j
+                JOIN idempotency_requests r ON j."Id" = r."JobId"
+                WHERE r."Key" = @key AND j."Status" = 1 AND j."ResultJson" IS NULL
+                    AND r."ResponseStatus" IS NULL AND r."ResponseBody" IS NULL
+                """, ("key", key)));
+            await AssertCountsAsync(1, 0, 4);
+        }
+        finally
+        {
+            await ExecuteAsync("DROP TRIGGER reject_test_commit ON idempotency_requests; DROP FUNCTION reject_test_commit()");
+        }
+    }
+
+    [Fact]
+    public async Task Concurrent_jobs_compete_for_the_last_seat()
+    {
+        await SetSeatsAsync(1);
+        await using var connection = await fixture.OpenAsync();
+        await using var gate = await connection.BeginTransactionAsync();
+        await using var command = CreateCommand(connection, """SELECT "Id" FROM trips WHERE "Id" = @trip FOR UPDATE""", ("trip", trip));
+        command.Transaction = gate;
+        await command.ExecuteScalarAsync();
+        var first = PostAsync(Guid.NewGuid());
+        var second = PostAsync(Guid.NewGuid());
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var poll = new PeriodicTimer(TimeSpan.FromMilliseconds(50));
+            while (await ScalarAsync("""
+                SELECT count(*)::int FROM pg_stat_activity
+                WHERE application_name = 'nvkdrive-http-tests' AND wait_event_type = 'Lock'
+                    AND query LIKE 'SELECT %FROM trips%FOR UPDATE%'
+                """) != 2)
+                await poll.WaitForNextTickAsync(timeout.Token);
+        }
+        finally
+        {
+            await gate.CommitAsync();
+        }
+        var responses = await Task.WhenAll(first, second);
+        Assert.Equal(new[] { 201, 409 }, responses.Select(response => response.Status).Order());
+        Expect(responses.Single(response => response.Status == 409), 409, "INSUFFICIENT_SEATS");
+        await AssertCountsAsync(2, 1, 0);
+    }
+
+    private async Task<(Guid Job, Guid Key)> SeedJobAsync(bool processing)
+    {
+        var job = Guid.NewGuid();
+        var key = Guid.NewGuid();
+        await ExecuteAsync("""
+            INSERT INTO booking_jobs ("Id", "UserId", "TripId", "SeatCount", "BookingForOthers",
+                "Status", "CreatedAt", "UpdatedAt", "LeaseWorkerId", "LeaseToken", "LeaseExpiresAt")
+            VALUES (@job, @owner, @trip, 1, FALSE, @status, now(), now(),
+                CASE WHEN @status = 1 THEN @worker END, CASE WHEN @status = 1 THEN 'test-lease' END,
+                CASE WHEN @status = 1 THEN now() + interval '10 minutes' END);
+            INSERT INTO idempotency_requests ("UserId", "Key", "JobId") VALUES (@owner, @key, @job);
+            """, ("job", job), ("owner", owner), ("trip", trip), ("status", processing ? 1 : 0),
+            ("worker", Guid.NewGuid()), ("key", key));
+        return (job, key);
+    }
+
+    private Task<Response> PostAsync(Guid key, int seats = 1, Guid? caller = null, bool anonymous = false,
+        string? submittedStatus = null)
+    {
+        var body = new Dictionary<string, object>
+        {
+            ["operation"] = "CREATE_BOOKING", ["tripId"] = trip, ["seatCount"] = seats, ["bookingForOthers"] = seats > 1,
+        };
+        if (submittedStatus is not null)
+            body["status"] = submittedStatus;
+        return SendAsync(HttpMethod.Post, "/jobs", "/jobs", anonymous ? null : caller ?? owner, body, key);
+    }
+
+    private Task<Response> GetAsync(Guid id, Guid? caller = null, bool anonymous = false) =>
+        SendAsync(HttpMethod.Get, $"/jobs/{id}", "/jobs/{jobId}", anonymous ? null : caller ?? owner);
+
+    private async Task<Response> SendAsync(HttpMethod method, string path, string route, Guid? caller,
+        object? body = null, Guid? key = null)
+    {
+        using var request = new HttpRequestMessage(method, new Uri(fixture.Address, path));
+        if (caller is { } user)
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", fixture.Token(user));
+        if (key is { } id)
+            request.Headers.Add("Idempotency-Key", id.ToString());
+        if (body is not null)
+            request.Content = JsonContent.Create(body);
+        using var response = await fixture.Client.SendAsync(request);
+        var result = new Response((int)response.StatusCode, await response.Content.ReadAsStringAsync());
+        using var json = JsonDocument.Parse(result.Body);
+        Contract.Validate(method.Method.ToLowerInvariant(), route, result.Status,
+            response.Content.Headers.ContentType?.MediaType, json.RootElement);
+        return result;
+    }
+
+    private static JsonElement Expect(Response response, int status, string? code = null)
+    {
+        Assert.True(response.Status == status, $"Expected {status} but got {response.Status}. Body: {response.Body}");
+        using var json = JsonDocument.Parse(response.Body);
+        if (code is not null)
+            Assert.Equal(code, json.RootElement.GetProperty("code").GetString());
+        return json.RootElement.Clone();
+    }
+
+    private static Guid JobId(JsonElement job) => job.GetProperty("id").GetGuid();
+
+    private async Task AssertFailedAsync(Guid id, string code)
+    {
+        var job = Expect(await GetAsync(id), 200);
+        Assert.Equal("FAILED", job.GetProperty("status").GetString());
+        Assert.Equal(code, job.GetProperty("error").GetProperty("code").GetString());
+    }
+
+    private Task SetSeatsAsync(int seats) => ExecuteAsync("""
+        INSERT INTO trips ("Id", "DriverId", "RemainingSeats", "Status") VALUES (@trip, @driver, @seats, 0)
+        ON CONFLICT ("Id") DO UPDATE SET "RemainingSeats" = EXCLUDED."RemainingSeats"
+        """, ("trip", trip), ("driver", Guid.NewGuid()), ("seats", seats));
+
+    private async Task AssertCountsAsync(int jobs, int bookings, int seats)
+    {
+        await using var connection = await fixture.OpenAsync();
+        await using var command = CreateCommand(connection, """
+            SELECT (SELECT count(*)::int FROM booking_jobs WHERE "TripId" = t."Id"),
+                   (SELECT count(*)::int FROM bookings WHERE "TripId" = t."Id"), t."RemainingSeats"
+            FROM trips t WHERE t."Id" = @trip
+            """, ("trip", trip));
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal((jobs, bookings, seats), (reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2)));
+    }
+
+    private async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = await fixture.OpenAsync();
+        await using var command = CreateCommand(connection, sql, parameters);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private async Task<int> ScalarAsync(string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = await fixture.OpenAsync();
+        await using var command = CreateCommand(connection, sql, parameters);
+        return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static NpgsqlCommand CreateCommand(NpgsqlConnection connection, string sql,
+        params (string Name, object Value)[] parameters)
+    {
+        var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters)
+            command.Parameters.AddWithValue(name, value);
+        return command;
+    }
+
+    private sealed record Response(int Status, string Body);
+}
