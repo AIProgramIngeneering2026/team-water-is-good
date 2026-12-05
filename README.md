@@ -87,6 +87,18 @@ HTTP API будет описан в OpenAPI. Создание брони буд�
 - Frontend: TypeScript и React.
 - Контейнеризация и локальный запуск: Docker и Docker Compose.
 
+Для локального запуска API поднимите PostgreSQL через `docker compose up -d --wait`.
+Укажите строку подключения в `ConnectionStrings__Bookings` и настройте
+`Jwt__Issuer`, `Jwt__Audience` и `Jwt__SigningKey`. Для JWT HS256 нужен ключ
+длиной от 32 байт и UUID пользователя в claim `sub`.
+
+Для базы из Compose строка подключения имеет вид
+`Host=127.0.0.1;Port=55437;Database=nvkdrive;Username=nvkdrive;Password=nvkdrive-dev`.
+Команда `dotnet run --project src/NVKDrive.Api` запускает API и применяет миграции.
+Установите `Bookings__SeedDemoTrip=true`, чтобы создать демонстрационную поездку
+с ID `10000000-0000-0000-0000-000000000001` на четыре места. Повторный запуск
+сохраняет текущий остаток мест.
+
 ## Документация
 
 - `docs/requirements.md` — пользовательские и ошибочные сценарии, критерии приёмки и полный жизненный цикл `BookingJob`.

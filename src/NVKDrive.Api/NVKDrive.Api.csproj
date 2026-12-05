@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.0" />
+    <ProjectReference Include="../NVKDrive.Core/Application/NVKDrive.Application.csproj" />
+    <ProjectReference Include="../NVKDrive.Core/Infrastructure/NVKDrive.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>
