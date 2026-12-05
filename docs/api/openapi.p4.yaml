@@ -1,0 +1,203 @@
+openapi: 3.0.3
+info:
+  title: NVKDrive Booking Jobs API
+  version: '0.4.0'
+security:
+  - bearerAuth: []
+paths:
+  /jobs:
+    post:
+      operationId: createBookingJob
+      summary: Создать и выполнить задачу бронирования
+      description: |
+        Задача выполняется синхронно. Ключ ограничен владельцем.
+        Повтор с той же командой возвращает сохранённый окончательный HTTP-ответ.
+        Пока исходная задача выполняется, повтор возвращает JOB_IN_PROGRESS.
+        Если задача осталась в CREATED, повтор может продолжить её выполнение.
+        Тот же ключ с другой командой возвращает IDEMPOTENCY_KEY_REUSED.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            $ref: '#/components/schemas/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingJobRequest'
+      responses:
+        '201':
+          description: Подтверждённая задача или сохранённый ответ о её создании
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingJob'
+        '400':
+          description: VALIDATION_ERROR, INVALID_OPERATION, INVALID_SEAT_COUNT или BOOKING_FOR_OTHERS_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: TRIP_NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: INSUFFICIENT_SEATS, SELF_BOOKING, TRIP_NOT_ACTIVE, INVALID_JOB_STATE, JOB_IN_PROGRESS или IDEMPOTENCY_KEY_REUSED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: PAYLOAD_TOO_LARGE. Тело запроса превышает 16384 байта.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR или окончательный исход PROCESSING_INTERRUPTED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /jobs/{jobId}:
+    get:
+      operationId: getBookingJob
+      summary: Прочитать состояние и результат своей задачи бронирования
+      description: |
+        Для FAILED возвращается HTTP 200 с причиной ошибки выполнения в поле error.
+        Чужая и отсутствующая задача дают одинаковый ответ.
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Состояние и сохранённый результат задачи
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingJob'
+        '400':
+          description: VALIDATION_ERROR. Неверный UUID задачи.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: JOB_NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  responses:
+    Unauthorized:
+      description: UNAUTHORIZED. Требуется действительный JWT с UUID пользователя в sub.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Id:
+      type: string
+      format: uuid
+      description: UUID в формате с дефисами. Нулевой UUID запрещён.
+    CreateBookingJobRequest:
+      type: object
+      additionalProperties: false
+      required: [operation, tripId, seatCount, bookingForOthers]
+      properties:
+        operation:
+          type: string
+          enum: [CREATE_BOOKING]
+        tripId:
+          $ref: '#/components/schemas/Id'
+        seatCount:
+          type: integer
+          minimum: 1
+          maximum: 20
+        bookingForOthers:
+          type: boolean
+          description: Должно быть true для бронирования более одного места.
+    BookingJob:
+      type: object
+      additionalProperties: false
+      required: [id, operation, status]
+      properties:
+        id:
+          $ref: '#/components/schemas/Id'
+        operation:
+          type: string
+          enum: [CREATE_BOOKING]
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        result:
+          $ref: '#/components/schemas/BookingResult'
+        error:
+          $ref: '#/components/schemas/Error'
+    JobStatus:
+      type: string
+      enum: [CREATED, PROCESSING, CONFIRMED, FAILED, COMPLETED, CANCELLED_BY_PASSENGER, CANCELLED_BY_DRIVER, CANCELLED_BECAUSE_TRIP_CANCELLED]
+    BookingResult:
+      type: object
+      additionalProperties: false
+      required: [bookingId, tripId, status, seatCount, remainingSeats]
+      properties:
+        bookingId:
+          $ref: '#/components/schemas/Id'
+        tripId:
+          $ref: '#/components/schemas/Id'
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        seatCount:
+          type: integer
+          minimum: 1
+        remainingSeats:
+          type: integer
+          minimum: 0
+          description: Остаток мест в момент создания брони.
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        field:
+          type: string
+        details:
+          type: object
+          additionalProperties: false
+          required: [jobId]
+          properties:
+            jobId:
+              $ref: '#/components/schemas/Id'
