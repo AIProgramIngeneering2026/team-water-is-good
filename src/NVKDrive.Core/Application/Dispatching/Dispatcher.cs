@@ -10,7 +10,8 @@ public sealed class Dispatcher(
     ToolRegistry registry,
     ICoreStore store,
     TimeProvider timeProvider,
-    TimeSpan leaseDuration)
+    TimeSpan leaseDuration,
+    IBookingJobResponseFactory? responses = null)
 {
     private readonly Guid workerId = Guid.NewGuid();
     private readonly TimeSpan leaseDuration = ValidateDuration(leaseDuration);
@@ -19,6 +20,18 @@ public sealed class Dispatcher(
 
     public ToolError? ExpireJob(Guid jobId) =>
         store.UpdateJob(jobId, job => job.ExpireLease(timeProvider.GetUtcNow()).ToToolError());
+
+    public async Task ExpireBookingJobAsync(Guid jobId, CancellationToken cancellationToken)
+    {
+        if (GetJob(jobId)?.Lease is not { } lease || lease.ExpiresAt > timeProvider.GetUtcNow())
+            return;
+
+        if (store is IBookingJobStore bookingStore && responses is not null)
+            await bookingStore.FinalizeFailureAsync(jobId,
+                job => job.ExpireLease(timeProvider.GetUtcNow()).ToToolError(), responses, cancellationToken);
+        else
+            ExpireJob(jobId);
+    }
 
     public Task<ToolResult<TResult>> DispatchAsync<TCommand, TResult>(
         string operation, TCommand command, Guid? userId = null, CancellationToken cancellationToken = default) =>
@@ -73,55 +86,74 @@ public sealed class Dispatcher(
         var leaseToken = jobId.HasValue ? Guid.NewGuid().ToString("N") : null;
         if (jobId is Guid id)
         {
-            ExpireJob(id);
+            await ExpireBookingJobAsync(id, cancellationToken);
             var startError = store.UpdateJob(id, job =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var now = timeProvider.GetUtcNow();
                 return job.Start(new JobLease(workerId, leaseToken!, now + leaseDuration), now).ToToolError();
             });
-            if (startError is not null) return new ToolResult<TResult>.Failure(startError);
+            if (startError is not null)
+            {
+                if (startError.Code == "JOB_LEASE_EXPIRED")
+                    await ExpireBookingJobAsync(id, cancellationToken);
+                return new ToolResult<TResult>.Failure(startError);
+            }
         }
 
         var context = new ToolContext(Guid.NewGuid(), userId, jobId, leaseToken);
-        await using var session = await store.BeginAsync(tripId, cancellationToken);
-
-        // A trip session can wait behind an earlier operation on the same trip.
-        // Check the lease again before invoking Tool.
-        cancellationToken.ThrowIfCancellationRequested();
-        if (jobId is Guid claimedId)
-        {
-            ExpireJob(claimedId);
-            if (GetJob(claimedId)?.Lease?.Token != leaseToken)
-                return ToolErrorExtensions.ExpiredLease().ToFailure<TResult>();
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        var result = await ExecuteToolAsync(factory, session, command, context, cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-
+        ToolResult<TResult> result;
         ToolError? writeError;
-        if (result is ToolResult<TResult>.Failure failure)
-            writeError = jobId is Guid failedId
-                ? store.UpdateJob(failedId, job =>
+        await using (var session = await store.BeginAsync(tripId, cancellationToken))
+        {
+
+            // A trip session can wait behind an earlier operation on the same trip.
+            // Check the lease again before invoking Tool.
+            cancellationToken.ThrowIfCancellationRequested();
+            if (jobId is Guid claimedId)
+            {
+                await ExpireBookingJobAsync(claimedId, cancellationToken);
+                if (GetJob(claimedId)?.Lease?.Token != leaseToken)
+                    return ToolErrorExtensions.ExpiredLease().ToFailure<TResult>();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            result = await ExecuteToolAsync(factory, session, command, context, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (jobId is not Guid finalId)
+                writeError = result is ToolResult<TResult>.Success ? session.Commit() : null;
+            else if (result is ToolResult<TResult>.Failure failure)
+            {
+                ToolError? Fail(BookingJob job) =>
+                    job.Fail(leaseToken!, timeProvider.GetUtcNow(), failure.Error.ToBookingJobError()).ToToolError();
+
+                if (store is IBookingJobStore bookingStore && responses is not null)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    return job.Fail(leaseToken!, timeProvider.GetUtcNow(), failure.Error.ToBookingJobError())
-                        .ToToolError();
-                })
-                : null;
-        else
-            writeError = jobId is Guid confirmedId
-                ? session.Commit(confirmedId, job =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    return job.Confirm(leaseToken!, timeProvider.GetUtcNow()).ToToolError();
-                })
-                : session.Commit();
+                    if (failure.Error.Code == "TOOL_EXECUTION_FAILED")
+                        return result;
+
+                    writeError = await bookingStore.FinalizeFailureAsync(finalId, Fail, responses, cancellationToken);
+                }
+                else
+                    writeError = store.UpdateJob(finalId, Fail);
+            }
+            else
+            {
+                ToolError? Confirm(BookingJob job) =>
+                    job.Confirm(leaseToken!, timeProvider.GetUtcNow()).ToToolError();
+
+                writeError = session is IBookingJobTransaction bookingSession && responses is not null
+                    && result is ToolResult<TResult>.Success { Value: BookingResult bookingResult }
+                    ? bookingSession.CommitBooking(finalId, Confirm, bookingResult, responses)
+                    : session.Commit(finalId, Confirm);
+            }
+        }
 
         if (writeError is null) return result;
 
-        if (jobId is Guid pendingId && writeError.Code == "JOB_LEASE_EXPIRED") ExpireJob(pendingId);
+        if (jobId is Guid pendingId && writeError.Code == "JOB_LEASE_EXPIRED")
+            await ExpireBookingJobAsync(pendingId, cancellationToken);
 
         return new ToolResult<TResult>.Failure(writeError);
     }

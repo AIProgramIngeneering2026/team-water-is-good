@@ -1,10 +1,12 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using NVKDrive.Api;
 using NVKDrive.Application.Bookings;
 using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddBookingPersistence(builder.Configuration);
 builder.Services.AddSingleton<IBookingJobResponseFactory, BookingJobResponseFactory>();
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
 {
@@ -31,6 +33,12 @@ builder.Services.AddAuthorizationBuilder().AddPolicy(JobEndpoints.CallerPolicy, 
         JobEndpoints.TryGetCallerId(context.User, out _)));
 
 var app = builder.Build();
+await using (var scope = app.Services.CreateAsyncScope())
+{
+    var factory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<NVKDrive.Infrastructure.Storage.Postgres.BookingDbContext>>();
+    await using var database = await factory.CreateDbContextAsync();
+    await database.Database.MigrateAsync();
+}
 app.Use(async (context, next) =>
 {
     try
