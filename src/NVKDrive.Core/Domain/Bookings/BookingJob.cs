@@ -8,16 +8,12 @@ public sealed class BookingJob(Guid id)
     public BookingJobError? Error { get; private set; }
 
     public BookingJob Copy()
-        => Restore(Id, Status, Lease, Error);
-
-    public static BookingJob Restore(
-        Guid id, BookingJobStatus status, JobLease? lease, BookingJobError? error)
     {
-        return new BookingJob(id)
+        return new BookingJob(Id)
         {
-            Status = status,
-            Lease = lease,
-            Error = error
+            Status = Status,
+            Lease = Lease,
+            Error = Error
         };
     }
 
