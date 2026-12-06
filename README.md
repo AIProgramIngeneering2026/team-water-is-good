@@ -125,5 +125,19 @@ dotnet test NVKDrive.sln
 
 ## Документация
 
+### Покрытие ядра и проверка PR
+
+Из корня репозитория запустите тесты ядра с порогом 70% ветвей суммарно по сборкам
+`NVKDrive.Domain` и `NVKDrive.Application`:
+
+```text
+dotnet test tests/NVKDrive.Core.Tests/NVKDrive.Core.Tests.csproj --configuration Release /p:CollectCoverage=true
+```
+
+Coverlet выводит сводку и создаёт `tests/NVKDrive.Core.Tests/coverage.cobertura.xml`.
+В CI проверка `P5 tests and coverage` запускает всё решение, включая HTTP-тесты
+с PostgreSQL, и применяет тот же порог. В настройках командного репозитория
+добавьте эту проверку в обязательные проверки для ветки `main`.
+
 - `docs/requirements.md` — пользовательские и ошибочные сценарии, критерии приёмки и полный жизненный цикл `BookingJob`.
 - `docs/CONTRIBUTING.md` — правила веток, коммитов, review и Definition of Done.

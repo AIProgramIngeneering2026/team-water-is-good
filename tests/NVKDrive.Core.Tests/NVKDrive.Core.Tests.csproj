@@ -6,7 +6,15 @@
         <IsTestProject>true</IsTestProject>
         <IsPackable>false</IsPackable>
     </PropertyGroup>
+    <PropertyGroup Condition="'$(CollectCoverage)' == 'true'">
+        <Include>[NVKDrive.Domain]*,[NVKDrive.Application]*</Include>
+        <CoverletOutputFormat>cobertura</CoverletOutputFormat>
+        <Threshold>70</Threshold>
+        <ThresholdType>branch</ThresholdType>
+        <ThresholdStat>total</ThresholdStat>
+    </PropertyGroup>
     <ItemGroup>
+        <PackageReference Include="coverlet.msbuild" Version="6.0.4" PrivateAssets="all"/>
         <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1"/>
         <PackageReference Include="xunit" Version="2.9.3"/>
         <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" PrivateAssets="all"/>
