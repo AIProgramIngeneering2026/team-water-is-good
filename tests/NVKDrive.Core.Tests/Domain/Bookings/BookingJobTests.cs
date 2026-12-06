@@ -8,7 +8,7 @@ public sealed class BookingJobTests
     private static readonly JobLease Lease = new(Guid.NewGuid(), "worker-token", Now.AddMinutes(1));
 
     [Fact]
-    public void RestartedJobExpiresAndRejectsLateSuccess()
+    public void test_job_after_restart_expires_and_rejects_late_success()
     {
         var storedJob = StartJob().Copy();
 
@@ -28,7 +28,7 @@ public sealed class BookingJobTests
     [InlineData(BookingJobStatus.CancelledByPassenger)]
     [InlineData(BookingJobStatus.CancelledByDriver)]
     [InlineData(BookingJobStatus.CancelledBecauseTripCancelled)]
-    public void CancelledJobRejectsLateSuccess(BookingJobStatus cancellation)
+    public void test_job_after_cancellation_rejects_late_success(BookingJobStatus cancellation)
     {
         var job = StartJob();
         Assert.Equal("JOB_ALREADY_PROCESSING", job.CancelByPassenger()?.Code);
@@ -48,7 +48,7 @@ public sealed class BookingJobTests
     }
 
     [Fact]
-    public void FailedJobRejectsSecondOutcome()
+    public void test_job_after_failure_rejects_second_outcome()
     {
         var job = StartJob();
         var failure = new BookingJobError("INSUFFICIENT_SEATS", "The trip is full.", "seatCount");
@@ -61,7 +61,7 @@ public sealed class BookingJobTests
     }
 
     [Fact]
-    public void CreatedJobCannotSucceedWithoutBeingStarted()
+    public void test_job_before_start_rejects_success()
     {
         var job = new BookingJob(Guid.NewGuid());
 
@@ -71,7 +71,7 @@ public sealed class BookingJobTests
     }
 
     [Fact]
-    public void SuccessfulJobCannotStartAgain()
+    public void test_job_after_success_rejects_restart()
     {
         var job = StartJob();
         Assert.Null(job.Confirm(Lease.Token, Now));
@@ -84,7 +84,7 @@ public sealed class BookingJobTests
     }
 
     [Fact]
-    public void OldWorkerCannotFinishWithWrongToken()
+    public void test_job_with_wrong_lease_token_rejects_outcome()
     {
         var job = StartJob();
 
