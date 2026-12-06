@@ -27,7 +27,7 @@ public sealed class DispatcherTests
     }
 
     [Fact]
-    public async Task UnknownOperationDoesNotClaimJob()
+    public async Task test_dispatch_unknown_operation_leaves_job_created()
     {
         var result = await DispatchBookingAsync();
 
@@ -36,7 +36,7 @@ public sealed class DispatcherTests
     }
 
     [Fact]
-    public async Task NewlyRegisteredToolRunsWithoutClaimingJobOrRequiringUser()
+    public async Task test_dispatch_registered_tool_without_job_returns_result()
     {
         registry.Register<string, string>(Operation, _ => new TestTool((command, context, _) =>
         {
@@ -54,7 +54,7 @@ public sealed class DispatcherTests
     }
 
     [Fact]
-    public async Task Z1_ConcurrentDispatchInvokesToolOnlyOnce()
+    public async Task test_dispatch_concurrent_requests_invokes_tool_once()
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -87,7 +87,7 @@ public sealed class DispatcherTests
     }
 
     [Fact]
-    public async Task ToolExceptionFailsJobAndDiscardsStagedWrites()
+    public async Task test_dispatch_when_tool_throws_fails_job_and_discards_writes()
     {
         var bookingId = Guid.NewGuid();
         RegisterStagingTool(bookingId, () => throw new InvalidOperationException("private details"));
@@ -103,7 +103,7 @@ public sealed class DispatcherTests
     }
 
     [Fact]
-    public async Task ExpiringLeaseRejectsSuccessfulToolResultAndDiscardsStagedWrites()
+    public async Task test_dispatch_when_lease_expires_discards_writes()
     {
         var bookingId = Guid.NewGuid();
         RegisterStagingTool(bookingId, () => clock.Advance(LeaseDuration));
@@ -117,7 +117,7 @@ public sealed class DispatcherTests
     }
 
     [Fact]
-    public async Task CancellingDispatchDiscardsStagedWritesAndLeavesJobForLeaseExpiry()
+    public async Task test_dispatch_when_cancelled_discards_writes()
     {
         using var cancellation = new CancellationTokenSource();
         var bookingId = Guid.NewGuid();
@@ -135,7 +135,7 @@ public sealed class DispatcherTests
     }
 
     [Fact]
-    public async Task Booking_does_not_wait_for_another_trips_session()
+    public async Task test_dispatch_when_another_trip_is_busy_runs_independently()
     {
         registry.Register<BookingCommand, BookingResult>("booking", session => new BookingTool(session));
         await using var otherSession = await store.BeginAsync(Guid.NewGuid(), CancellationToken.None);
@@ -149,7 +149,7 @@ public sealed class DispatcherTests
     }
 
     [Fact]
-    public async Task Successful_dispatch_overrides_a_conflicting_staged_job()
+    public async Task test_dispatch_when_tool_stages_conflicting_job_preserves_success()
     {
         var bookingId = Guid.NewGuid();
         registry.Register<string, string>(Operation, session => new TestTool((_, context, _) =>

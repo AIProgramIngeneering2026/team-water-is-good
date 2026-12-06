@@ -15,7 +15,7 @@ public sealed class ToolsTests
     [InlineData(1, null, "INVALID_PARAMETER", "bookingForOthers")]
     [InlineData(2, false, "BOOKING_FOR_OTHERS_REQUIRED", "bookingForOthers")]
     [InlineData(3, true, "INSUFFICIENT_SEATS", "seatCount")]
-    public async Task BookingFailureIdentifiesFieldAndPreservesSeats(
+    public async Task test_booking_with_invalid_parameters_preserves_seats(
         int? seatCount, bool? bookingForOthers, string expectedCode, string expectedField)
     {
         var trip = NewTrip();
@@ -33,7 +33,7 @@ public sealed class ToolsTests
     }
 
     [Fact]
-    public async Task DriverCannotBookOwnTrip()
+    public async Task test_booking_by_driver_of_same_trip_is_rejected()
     {
         var trip = NewTrip();
         var session = new TestSession(trip);
@@ -50,7 +50,7 @@ public sealed class ToolsTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task AutomaticCompletionUsesArrivalWhenPresentAndAllowsExactThreshold(bool hasArrivalTime)
+    public async Task test_completion_at_time_threshold_uses_arrival_if_present(bool hasArrivalTime)
     {
         var trip = NewTrip();
         if (hasArrivalTime)
@@ -78,7 +78,7 @@ public sealed class ToolsTests
     }
 
     [Fact]
-    public async Task ManualCompletionRequiresTripDriver()
+    public async Task test_completion_by_non_driver_is_rejected()
     {
         var trip = NewTrip();
         var session = new TestSession(trip);
