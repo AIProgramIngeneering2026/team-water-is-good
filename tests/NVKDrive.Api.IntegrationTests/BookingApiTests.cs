@@ -74,6 +74,29 @@ public sealed class BookingApiTests(BookingApiFixture fixture) : IClassFixture<B
     }
 
     [Fact]
+    public async Task test_create_job_with_concurrent_identical_requests_books_once()
+    {
+        var key = Guid.NewGuid();
+
+        var responses = await Task.WhenAll(PostAsync(key), PostAsync(key));
+
+        var completed = responses.First(response => response.Status == 201);
+        var id = JobId(Expect(completed, 201));
+        Assert.All(responses, response =>
+        {
+            if (response.Status == 201)
+                Assert.Equal(completed, response);
+            else
+                Assert.Equal(id, Expect(response, 409, "JOB_IN_PROGRESS").GetProperty("details").GetProperty("jobId").GetGuid());
+        });
+        Assert.Equal(completed, await PostAsync(key));
+        var read = Expect(await GetAsync(id), 200);
+        Assert.Equal("CONFIRMED", read.GetProperty("status").GetString());
+        Assert.Equal(3, read.GetProperty("result").GetProperty("remainingSeats").GetInt32());
+        await AssertCountsAsync(1, 1, 3);
+    }
+
+    [Fact]
     public async Task Created_can_resume_and_expired_processing_persists_failure()
     {
         var (created, createdKey) = await SeedJobAsync(processing: false);
