@@ -7,6 +7,7 @@ using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddBookingPersistence(builder.Configuration);
+builder.Services.AddGeocoding(builder.Configuration);
 builder.Services.AddSingleton<IBookingJobResponseFactory, BookingJobResponseFactory>();
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
 {
@@ -84,6 +85,7 @@ app.UseStatusCodePages(async statusContext =>
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapBookingJobs();
+app.MapGeocoding();
 app.Run();
 
 public partial class Program { }
