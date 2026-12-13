@@ -7,13 +7,22 @@ public static class GeocodingEndpoints
 {
     public static void AddGeocoding(this IServiceCollection services, IConfiguration configuration)
     {
-        services.Configure<GeocoderOptions>(configuration.GetSection(GeocoderOptions.SectionName));
-        services.AddHttpClient(nameof(YandexGeocoder), client => client.Timeout = TimeSpan.FromSeconds(5))
+        services.AddOptions<GeocoderOptions>()
+            .Bind(configuration.GetSection(GeocoderOptions.SectionName))
+            .Validate(options => options.BaseUrl is { IsAbsoluteUri: true, Scheme: "http" or "https" },
+                "Geocoder:BaseUrl must be an absolute HTTP or HTTPS URL.")
+            .Validate(options => IsValidTimeout(options.AttemptTimeout) && IsValidTimeout(options.OperationTimeout),
+                "Geocoder timeouts must be positive and supported by CancellationTokenSource.")
+            .ValidateOnStart();
+        services.AddHttpClient(nameof(YandexGeocoder), client => client.Timeout = Timeout.InfiniteTimeSpan)
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false })
             .AddTypedClient<YandexGeocoder>((client, serviceProvider) => new YandexGeocoder(
                 client, serviceProvider.GetRequiredService<IOptions<GeocoderOptions>>().Value))
             .RemoveAllLoggers(); // The provider requires the key in the query string.
     }
+
+    private static bool IsValidTimeout(TimeSpan timeout) =>
+        timeout >= TimeSpan.FromMilliseconds(1) && timeout.TotalMilliseconds <= uint.MaxValue - 1;
 
     public static void MapGeocoding(this IEndpointRouteBuilder endpoints)
     {
