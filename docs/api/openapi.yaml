@@ -128,6 +128,10 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "502":
           $ref: "#/components/responses/LocationProviderUnavailable"
+        "503":
+          $ref: "#/components/responses/LocationProviderUnavailable"
+        "504":
+          $ref: "#/components/responses/LocationProviderUnavailable"
         "500":
           $ref: "#/components/responses/InternalError"
 
