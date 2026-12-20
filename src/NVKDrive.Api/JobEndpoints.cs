@@ -88,7 +88,7 @@ internal static class JobEndpoints
         };
     }
 
-    private static async Task<IResult> FindAsync(string jobId, HttpContext context)
+    private static async Task<IResult> FindAsync(string jobId, HttpContext context, ILoggerFactory loggerFactory)
     {
         if (!Guid.TryParseExact(jobId, "D", out var id) || id == Guid.Empty)
             return ApiResponses.ValidationError("A valid job UUID is required.", "jobId");
@@ -96,6 +96,14 @@ internal static class JobEndpoints
         TryGetCallerId(context.User, out var userId);
         var operations = context.RequestServices.GetRequiredService<IBookingJobOperations>();
         var job = await operations.FindAsync(userId, id, context.RequestAborted);
+        if (job is not null)
+        {
+            loggerFactory.CreateLogger(typeof(JobEndpoints).FullName!)
+                .LogInformation(new EventId(7103, "BookingJobViewed"),
+                    "BookingJobViewed {job_id} {operation} {outcome}",
+                    id, "GET_JOB", job.Status.ToString());
+        }
+
         return job is null
             ? ApiResponses.Error(404, "JOB_NOT_FOUND", "The booking job was not found.", "jobId")
             : ApiResponses.Snapshot(ApiResponses.Job(200, job));
