@@ -129,6 +129,82 @@ public sealed class BookingApiTests(BookingApiFixture fixture) : IClassFixture<B
         await AssertCountsAsync(1, 0, 1);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Booking_events_connect_creation_and_status_without_logging_secrets(bool succeeds)
+    {
+        if (!succeeds)
+            await SetSeatsAsync(0);
+
+        var secret = $"synthetic-secret-{Guid.NewGuid():N}";
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(fixture.Address, "/jobs"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", fixture.Token(owner));
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+        request.Headers.Add("X-Correlation-ID", secret);
+        request.Content = JsonContent.Create(new
+        {
+            operation = "CREATE_BOOKING", tripId = trip, seatCount = 1, bookingForOthers = false
+        });
+
+        using var creation = await fixture.Client.SendAsync(request);
+        var body = Expect(new Response((int)creation.StatusCode, await creation.Content.ReadAsStringAsync()),
+            succeeds ? 201 : 409, succeeds ? null : "INSUFFICIENT_SEATS");
+        var id = succeeds ? JobId(body) : body.GetProperty("details").GetProperty("jobId").GetGuid();
+        var creationId = Assert.Single(creation.Headers.GetValues("X-Correlation-ID"));
+
+        using var lookup = new HttpRequestMessage(HttpMethod.Get, new Uri(fixture.Address, $"/jobs/{id}"));
+        lookup.Headers.Authorization = request.Headers.Authorization;
+        using var status = await fixture.Client.SendAsync(lookup);
+        status.EnsureSuccessStatusCode();
+        var lookupId = Assert.Single(status.Headers.GetValues("X-Correlation-ID"));
+        Assert.NotEqual(creationId, lookupId);
+        Assert.NotEqual(secret, creationId);
+
+        var invalid = await SendAsync(HttpMethod.Post, "/jobs", "/jobs", owner,
+            new { operation = "CREATE_BOOKING", @private = secret }, Guid.NewGuid());
+        Assert.Equal(400, invalid.Status);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        JsonElement[] events;
+        do
+        {
+            events = fixture.Log.Select(line =>
+            {
+                using var json = JsonDocument.Parse(line);
+                return json.RootElement.Clone();
+            }).Where(entry => entry.TryGetProperty("State", out var state)
+                && state.TryGetProperty("job_id", out var job) && job.GetGuid() == id).ToArray();
+            if (events.Length < 3)
+                await Task.Delay(20, wait.Token);
+        } while (events.Length < 3);
+
+        Assert.Collection(events,
+            entry => CheckEvent(entry, 7101, "Information", creationId, "CREATE_BOOKING", "Started"),
+            entry =>
+            {
+                CheckEvent(entry, 7102, succeeds ? "Information" : "Warning", creationId,
+                    "CREATE_BOOKING", succeeds ? "Confirmed" : "Failed");
+                if (!succeeds)
+                    Assert.Equal("INSUFFICIENT_SEATS", entry.GetProperty("State").GetProperty("error_code").GetString());
+            },
+            entry => CheckEvent(entry, 7103, "Information", lookupId, "GET_JOB", succeeds ? "Confirmed" : "Failed"));
+        Assert.DoesNotContain(fixture.RawLog, line => line.Contains(secret, StringComparison.Ordinal)
+            || line.Contains(request.Headers.Authorization!.Parameter!, StringComparison.Ordinal));
+    }
+
+    private static void CheckEvent(JsonElement entry, int id, string level, string correlationId,
+        string operation, string outcome)
+    {
+        Assert.Equal(id, entry.GetProperty("EventId").GetInt32());
+        Assert.Equal(level, entry.GetProperty("LogLevel").GetString());
+        Assert.True(entry.GetProperty("Timestamp").TryGetDateTimeOffset(out _));
+        Assert.Contains(entry.GetProperty("Scopes").EnumerateArray(),
+            scope => scope.TryGetProperty("correlation_id", out var value) && value.GetString() == correlationId);
+        var state = entry.GetProperty("State");
+        Assert.Equal(operation, state.GetProperty("operation").GetString());
+        Assert.Equal(outcome, state.GetProperty("outcome").GetString());
+    }
+
     [Fact]
     public async Task Failed_commit_rolls_back_booking_result_and_response()
     {
