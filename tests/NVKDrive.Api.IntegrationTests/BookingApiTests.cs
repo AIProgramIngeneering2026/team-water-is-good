@@ -2,10 +2,11 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Npgsql;
+using Xunit.Abstractions;
 
 namespace NVKDrive.Api.IntegrationTests;
 
-public sealed class BookingApiTests(BookingApiFixture fixture) : IClassFixture<BookingApiFixture>, IAsyncLifetime
+public sealed class BookingApiTests(BookingApiFixture fixture, ITestOutputHelper output) : IClassFixture<BookingApiFixture>, IAsyncLifetime
 {
     private static readonly OpenApiContract Contract = new();
     private readonly Guid owner = Guid.NewGuid();
@@ -244,10 +245,82 @@ public sealed class BookingApiTests(BookingApiFixture fixture) : IClassFixture<B
                     AND r."ResponseStatus" IS NULL AND r."ResponseBody" IS NULL
                 """, ("key", key)));
             await AssertCountsAsync(1, 0, 4);
+
+            await using var connection = await fixture.OpenAsync();
+            await using var lookup = CreateCommand(connection,
+                """SELECT "JobId" FROM idempotency_requests WHERE "UserId" = @owner AND "Key" = @key""",
+                ("owner", owner), ("key", key));
+            var jobId = Assert.IsType<Guid>(await lookup.ExecuteScalarAsync());
+            await WriteFailedCommitEventsAsync(jobId);
+
+            // Advance only this test job's lease to exercise recovery immediately.
+            await ExecuteAsync("""
+                UPDATE booking_jobs SET "LeaseExpiresAt" = now() - interval '1 second' WHERE "Id" = @job
+                """, ("job", jobId));
+            await AssertFailedAsync(jobId, "PROCESSING_INTERRUPTED");
+            output.WriteLine($"job_id={jobId} status=FAILED error_code=PROCESSING_INTERRUPTED");
         }
         finally
         {
             await ExecuteAsync("DROP TRIGGER reject_test_commit ON idempotency_requests; DROP FUNCTION reject_test_commit()");
+        }
+    }
+
+    private async Task WriteFailedCommitEventsAsync(Guid jobId)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var poll = new PeriodicTimer(TimeSpan.FromMilliseconds(50));
+        var events = new Dictionary<int, (string? CorrelationId, JsonElement Log)>();
+        while (events.Count < 2)
+        {
+            foreach (var line in fixture.Log.ToArray())
+            {
+                if (!line.StartsWith('{'))
+                    continue;
+
+                using var document = JsonDocument.Parse(line);
+                var log = document.RootElement;
+                var eventId = log.GetProperty("EventId").GetInt32();
+                if (eventId is not (7101 or 7102))
+                    continue;
+
+                var state = log.GetProperty("State");
+                if (state.GetProperty("job_id").GetGuid() != jobId)
+                    continue;
+
+                var correlationId = log.GetProperty("Scopes").EnumerateArray()
+                    .Where(scope => scope.ValueKind == JsonValueKind.Object)
+                    .Single(scope => scope.TryGetProperty("correlation_id", out _))
+                    .GetProperty("correlation_id").GetString();
+                events[eventId] = (correlationId, log.Clone());
+            }
+
+            if (events.Count < 2)
+                await poll.WaitForNextTickAsync(timeout.Token);
+        }
+
+        Assert.False(string.IsNullOrWhiteSpace(events[7101].CorrelationId));
+        Assert.Equal(events[7101].CorrelationId, events[7102].CorrelationId);
+        Assert.Equal("Started", events[7101].Log.GetProperty("State").GetProperty("outcome").GetString());
+        var completion = events[7102].Log.GetProperty("State");
+        Assert.Equal("Interrupted", completion.GetProperty("outcome").GetString());
+        Assert.Equal("EXECUTION_INTERRUPTED", completion.GetProperty("error_code").GetString());
+
+        foreach (var eventId in new[] { 7101, 7102 })
+        {
+            var (correlationId, log) = events[eventId];
+            var state = log.GetProperty("State");
+            output.WriteLine(JsonSerializer.Serialize(new
+            {
+                timestamp = log.GetProperty("Timestamp").GetString(),
+                level = log.GetProperty("LogLevel").GetString(),
+                event_id = eventId,
+                correlation_id = correlationId,
+                job_id = jobId,
+                operation = state.GetProperty("operation").GetString(),
+                outcome = state.GetProperty("outcome").GetString(),
+                error_code = state.TryGetProperty("error_code", out var error) ? error.GetString() : null,
+            }));
         }
     }
 
