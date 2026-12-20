@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using NVKDrive.Application.Bookings;
 using NVKDrive.Application.Storage;
 using NVKDrive.Application.Tools;
@@ -11,8 +13,10 @@ public sealed class Dispatcher(
     ICoreStore store,
     TimeProvider timeProvider,
     TimeSpan leaseDuration,
-    IBookingJobResponseFactory? responses = null)
+    IBookingJobResponseFactory? responses = null,
+    ILogger<Dispatcher>? logger = null)
 {
+    private readonly ILogger<Dispatcher> events = logger ?? NullLogger<Dispatcher>.Instance;
     private readonly Guid workerId = Guid.NewGuid();
     private readonly TimeSpan leaseDuration = ValidateDuration(leaseDuration);
 
@@ -101,6 +105,48 @@ public sealed class Dispatcher(
             }
         }
 
+        if (jobId is not Guid executionId)
+            return await ExecuteAsync(factory, command, userId, tripId, jobId, leaseToken, cancellationToken);
+
+        events.LogInformation(new EventId(7101, "BookingJobStarted"),
+            "BookingJobStarted {job_id} {operation} {outcome}", executionId, operation, "Started");
+        try
+        {
+            var result = await ExecuteAsync(factory, command, userId, tripId, jobId, leaseToken, cancellationToken);
+            if (result is ToolResult<TResult>.Failure failure)
+                LogFailure(executionId, operation, failure.Error.Code,
+                    failure.Error.Code == "TOOL_EXECUTION_FAILED" ? "Interrupted" : "Failed");
+            else
+                events.LogInformation(new EventId(7102, "BookingJobCompleted"),
+                    "BookingJobCompleted {job_id} {operation} {outcome}", executionId, operation, "Confirmed");
+
+            return result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            LogFailure(executionId, operation, "EXECUTION_CANCELED", "Interrupted");
+            throw;
+        }
+        catch (Exception)
+        {
+            LogFailure(executionId, operation, "EXECUTION_INTERRUPTED", "Interrupted");
+            throw;
+        }
+    }
+
+    private void LogFailure(Guid jobId, string operation, string code, string outcome) =>
+        events.LogWarning(new EventId(7102, "BookingJobCompleted"),
+            "BookingJobCompleted {job_id} {operation} {outcome} {error_code}", jobId, operation, outcome, code);
+
+    private async Task<ToolResult<TResult>> ExecuteAsync<TCommand, TResult>(
+        Func<IToolSession, ITool<TCommand, TResult>> factory,
+        TCommand command,
+        Guid? userId,
+        Guid tripId,
+        Guid? jobId,
+        string? leaseToken,
+        CancellationToken cancellationToken)
+    {
         var context = new ToolContext(Guid.NewGuid(), userId, jobId, leaseToken);
         ToolResult<TResult> result;
         ToolError? writeError;

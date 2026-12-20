@@ -6,6 +6,15 @@ using NVKDrive.Application.Bookings;
 using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Logging.ClearProviders();
+builder.Logging.AddJsonConsole(options =>
+{
+    options.IncludeScopes = true;
+    options.UseUtcTimestamp = true;
+    options.TimestampFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
+});
+builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
+builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.None);
 builder.Services.AddBookingPersistence(builder.Configuration);
 builder.Services.AddGeocoding(builder.Configuration);
 builder.Services.AddSingleton<IBookingJobResponseFactory, BookingJobResponseFactory>();
@@ -42,6 +51,20 @@ await using (var scope = app.Services.CreateAsyncScope())
 }
 app.Use(async (context, next) =>
 {
+    var correlationId = Guid.NewGuid().ToString("N");
+    context.Response.OnStarting(() =>
+    {
+        context.Response.Headers["X-Correlation-ID"] = correlationId;
+        return Task.CompletedTask;
+    });
+    using var scope = app.Logger.BeginScope(new Dictionary<string, object>
+    {
+        ["correlation_id"] = correlationId
+    });
+    await next(context);
+});
+app.Use(async (context, next) =>
+{
     try
     {
         await next(context);
@@ -58,9 +81,9 @@ app.Use(async (context, next) =>
             : ApiResponses.ValidationError("The request is invalid.");
         await response.ExecuteAsync(context);
     }
-    catch (Exception exception) when (!context.Response.HasStarted)
+    catch (Exception) when (!context.Response.HasStarted)
     {
-        app.Logger.LogError(exception, "The request could not be completed.");
+        app.Logger.LogError("The request could not be completed. {error_code}", "INTERNAL_ERROR");
         context.Response.Clear();
         await ApiResponses.InternalError().ExecuteAsync(context);
     }

@@ -29,7 +29,8 @@ internal static class BookingPersistence
                 BookingJobOperations.CreateOperation, session => new BookingTool(session));
             return new Dispatcher(registry, provider.GetRequiredService<IBookingJobStore>(),
                 TimeProvider.System, TimeSpan.FromSeconds(30),
-                provider.GetRequiredService<IBookingJobResponseFactory>());
+                provider.GetRequiredService<IBookingJobResponseFactory>(),
+                provider.GetRequiredService<ILogger<Dispatcher>>());
         });
     }
 
