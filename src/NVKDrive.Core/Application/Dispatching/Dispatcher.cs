@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using NVKDrive.Application.Bookings;
 using NVKDrive.Application.Storage;
 using NVKDrive.Application.Tools;
@@ -15,6 +16,7 @@ public sealed class Dispatcher(
     IBookingJobResponseFactory? responses = null,
     ILogger<Dispatcher>? logger = null)
 {
+    private readonly ILogger<Dispatcher> events = logger ?? NullLogger<Dispatcher>.Instance;
     private readonly Guid workerId = Guid.NewGuid();
     private readonly TimeSpan leaseDuration = ValidateDuration(leaseDuration);
 
@@ -106,7 +108,7 @@ public sealed class Dispatcher(
         if (jobId is not Guid executionId)
             return await ExecuteAsync(factory, command, userId, tripId, jobId, leaseToken, cancellationToken);
 
-        logger?.LogInformation(new EventId(7101, "BookingJobStarted"),
+        events.LogInformation(new EventId(7101, "BookingJobStarted"),
             "BookingJobStarted {job_id} {operation} {outcome}", executionId, operation, "Started");
         try
         {
@@ -115,7 +117,7 @@ public sealed class Dispatcher(
                 LogFailure(executionId, operation, failure.Error.Code,
                     failure.Error.Code == "TOOL_EXECUTION_FAILED" ? "Interrupted" : "Failed");
             else
-                logger?.LogInformation(new EventId(7102, "BookingJobCompleted"),
+                events.LogInformation(new EventId(7102, "BookingJobCompleted"),
                     "BookingJobCompleted {job_id} {operation} {outcome}", executionId, operation, "Confirmed");
 
             return result;
@@ -133,7 +135,7 @@ public sealed class Dispatcher(
     }
 
     private void LogFailure(Guid jobId, string operation, string code, string outcome) =>
-        logger?.LogWarning(new EventId(7102, "BookingJobCompleted"),
+        events.LogWarning(new EventId(7102, "BookingJobCompleted"),
             "BookingJobCompleted {job_id} {operation} {outcome} {error_code}", jobId, operation, outcome, code);
 
     private async Task<ToolResult<TResult>> ExecuteAsync<TCommand, TResult>(

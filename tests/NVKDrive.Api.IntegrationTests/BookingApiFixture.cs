@@ -23,6 +23,7 @@ public sealed class BookingApiFixture : IAsyncLifetime
     private bool composeStarted;
 
     internal ConcurrentQueue<string> Log { get; } = new();
+    internal ConcurrentQueue<string> RawLog { get; } = new();
 
     internal HttpClient Client { get; } = new() { Timeout = TimeSpan.FromSeconds(25) };
 
@@ -115,22 +116,36 @@ public sealed class BookingApiFixture : IAsyncLifetime
 
         var ready = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
         Log.Clear();
+        RawLog.Clear();
         api = new Process { StartInfo = info, EnableRaisingEvents = true };
         api.OutputDataReceived += (_, args) =>
         {
             if (args.Data is not { } line)
                 return;
-            Log.Enqueue(line);
+            RawLog.Enqueue(line);
             if (!line.StartsWith('{'))
                 return;
 
-            using var json = JsonDocument.Parse(line);
-            const string listening = "Now listening on: ";
-            if (json.RootElement.TryGetProperty("Message", out var message)
-                && message.GetString() is { } value && value.StartsWith(listening, StringComparison.Ordinal))
-                ready.TrySetResult(new Uri(value[listening.Length..]));
+            try
+            {
+                using var json = JsonDocument.Parse(line);
+                var entry = json.RootElement;
+                if (!entry.TryGetProperty("EventId", out var eventId) || eventId.ValueKind != JsonValueKind.Number)
+                    return;
+
+                Log.Enqueue(line);
+                const string listening = "Now listening on: ";
+                if (entry.TryGetProperty("Message", out var message) && message.ValueKind == JsonValueKind.String
+                    && message.GetString() is { } value && value.StartsWith(listening, StringComparison.Ordinal)
+                    && Uri.TryCreate(value[listening.Length..], UriKind.Absolute, out var address))
+                    ready.TrySetResult(address);
+            }
+            catch (JsonException)
+            {
+                // Raw output remains available for diagnostics and secret checks.
+            }
         };
-        api.ErrorDataReceived += (_, args) => { if (args.Data is not null) Log.Enqueue(args.Data); };
+        api.ErrorDataReceived += (_, args) => { if (args.Data is not null) RawLog.Enqueue(args.Data); };
         api.Exited += (_, _) => ready.TrySetException(new InvalidOperationException("The API exited during startup."));
         api.Start();
         api.BeginOutputReadLine();
@@ -141,7 +156,7 @@ public sealed class BookingApiFixture : IAsyncLifetime
         }
         catch (Exception error)
         {
-            throw new InvalidOperationException(string.Join(Environment.NewLine, Log), error);
+            throw new InvalidOperationException(string.Join(Environment.NewLine, RawLog), error);
         }
     }
 

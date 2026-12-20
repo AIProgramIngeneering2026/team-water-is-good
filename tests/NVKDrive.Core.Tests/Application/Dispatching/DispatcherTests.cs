@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using NVKDrive.Application.Bookings;
 using NVKDrive.Application.Dispatching;
 using NVKDrive.Application.Tools;
@@ -18,12 +19,13 @@ public sealed class DispatcherTests
     private readonly ToolRegistry registry = new();
     private readonly InMemoryCoreStore store;
     private readonly Dispatcher dispatcher;
+    private readonly EventLogger logger = new();
 
     public DispatcherTests()
     {
         var trip = new Trip(tripId, Guid.NewGuid(), 2, null, null);
         store = new InMemoryCoreStore([trip], [new BookingJob(jobId)]);
-        dispatcher = new Dispatcher(registry, store, clock, LeaseDuration);
+        dispatcher = new Dispatcher(registry, store, clock, LeaseDuration, logger: logger);
     }
 
     [Fact]
@@ -83,6 +85,7 @@ public sealed class DispatcherTests
 
         Assert.IsType<ToolResult<string>.Success>(await first);
         Assert.Equal(1, calls);
+        Assert.Equal(new[] { 7101, 7102 }, logger.Events.Select(e => e.Id));
         Assert.Equal(BookingJobStatus.Confirmed, dispatcher.GetJob(jobId)?.Status);
     }
 
@@ -124,6 +127,8 @@ public sealed class DispatcherTests
         RegisterStagingTool(bookingId, cancellation.Cancel);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => DispatchBookingAsync(cancellation.Token));
+        Assert.Equal(new[] { 7101, 7102 }, logger.Events.Select(e => e.Id));
+        Assert.Contains("EXECUTION_CANCELED", logger.Events.Last().Message);
 
         await AssertNoBookingAsync(bookingId);
         Assert.Equal(BookingJobStatus.Processing, dispatcher.GetJob(jobId)?.Status);
@@ -197,6 +202,19 @@ public sealed class DispatcherTests
     private static ToolError ErrorOf(ToolResult<string> result)
     {
         return Assert.IsType<ToolResult<string>.Failure>(result).Error;
+    }
+
+    private sealed class EventLogger : ILogger<Dispatcher>
+    {
+        public List<(int Id, string Message)> Events { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Events.Add((eventId.Id, formatter(state, exception)));
     }
 
     private sealed class TestClock : TimeProvider

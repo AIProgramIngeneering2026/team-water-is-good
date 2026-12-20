@@ -168,7 +168,7 @@ public sealed class BookingApiTests(BookingApiFixture fixture) : IClassFixture<B
         JsonElement[] events;
         do
         {
-            events = fixture.Log.Where(line => line.StartsWith('{')).Select(line =>
+            events = fixture.Log.Select(line =>
             {
                 using var json = JsonDocument.Parse(line);
                 return json.RootElement.Clone();
@@ -188,7 +188,7 @@ public sealed class BookingApiTests(BookingApiFixture fixture) : IClassFixture<B
                     Assert.Equal("INSUFFICIENT_SEATS", entry.GetProperty("State").GetProperty("error_code").GetString());
             },
             entry => CheckEvent(entry, 7103, "Information", lookupId, "GET_JOB", succeeds ? "Confirmed" : "Failed"));
-        Assert.DoesNotContain(fixture.Log, line => line.Contains(secret, StringComparison.Ordinal)
+        Assert.DoesNotContain(fixture.RawLog, line => line.Contains(secret, StringComparison.Ordinal)
             || line.Contains(request.Headers.Authorization!.Parameter!, StringComparison.Ordinal));
     }
 
