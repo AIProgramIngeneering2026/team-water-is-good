@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using NVKDrive.Api;
@@ -16,6 +17,8 @@ builder.Logging.AddJsonConsole(options =>
 builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
 builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.None);
 builder.Services.AddBookingPersistence(builder.Configuration);
+builder.Services.AddHealthChecks()
+    .AddCheck<PostgresReadinessCheck>("postgres", timeout: TimeSpan.FromSeconds(3));
 builder.Services.AddGeocoding(builder.Configuration);
 builder.Services.AddSingleton<IBookingJobResponseFactory, BookingJobResponseFactory>();
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
@@ -109,6 +112,8 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapBookingJobs();
 app.MapGeocoding();
+app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
+app.MapHealthChecks("/health/ready");
 app.Run();
 
 public partial class Program { }

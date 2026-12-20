@@ -104,7 +104,58 @@ dotnet test tests/NVKDrive.Geocoder.IntegrationTests/NVKDrive.Geocoder.Integrati
 - Frontend: TypeScript и React.
 - Контейнеризация и локальный запуск: Docker и Docker Compose.
 
-Для локального запуска API поднимите PostgreSQL через `docker compose up -d --wait`.
+### Запуск из чистого клона
+
+Из корня репозитория запустите API и PostgreSQL с Docker Compose v2:
+
+```powershell
+docker compose up -d --build
+```
+
+Для сборки и проверок состояния личные токены не требуются. Порты и другие параметры
+можно изменить в локальном `.env` по образцу [`.env.example`](.env.example).
+API применяет миграции при старте. Дождитесь HTTP 200 от
+`curl.exe -sS -i http://127.0.0.1:5080/health/ready`.
+Для авторизованных сценариев задайте свой локальный `NVKDRIVE_JWT_SIGNING_KEY`
+длиной от 32 байт и подпишите им токен с настроенными issuer, audience и UUID
+пользователя в claim `sub`.
+
+#### Проверка состояния при остановке PostgreSQL
+
+`/health/live` показывает, отвечает ли API, и не обращается к БД.
+`/health/ready` проверяет доступность PostgreSQL. При недоступной БД ожидается
+HTTP 503 от readiness и HTTP 200 от liveness. После восстановления БД оба
+маршрута должны вернуть HTTP 200.
+
+```powershell
+$api = docker compose ps -q api
+$startedAt = docker inspect --format '{{.State.StartedAt}}' $api
+curl.exe -sS -i http://127.0.0.1:5080/health/ready
+curl.exe -sS -i http://127.0.0.1:5080/health/live
+
+docker compose stop postgres
+curl.exe -sS -i http://127.0.0.1:5080/health/ready
+curl.exe -sS -i http://127.0.0.1:5080/health/live
+
+docker compose up -d --wait postgres
+curl.exe -sS -i http://127.0.0.1:5080/health/ready
+curl.exe -sS -i http://127.0.0.1:5080/health/live
+if ((docker compose ps -q api) -ne $api -or
+    (docker inspect --format '{{.State.StartedAt}}' $api) -ne $startedAt) {
+    throw 'API перезапустился во время проверки'
+}
+```
+
+Если меняли порт API, используйте его в командах проверки. Остановка сервиса
+с сохранением данных в томе PostgreSQL:
+
+```powershell
+docker compose down
+```
+
+### Запуск API через .NET SDK
+
+Для локального запуска API поднимите PostgreSQL через `docker compose up -d --wait postgres`.
 Укажите строку подключения в `ConnectionStrings__Bookings` и настройте
 `Jwt__Issuer`, `Jwt__Audience` и `Jwt__SigningKey`. Для JWT HS256 нужен ключ
 длиной от 32 байт и UUID пользователя в claim `sub`.

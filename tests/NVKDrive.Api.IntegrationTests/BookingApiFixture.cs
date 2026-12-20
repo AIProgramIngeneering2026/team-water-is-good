@@ -32,7 +32,7 @@ public sealed class BookingApiFixture : IAsyncLifetime
         composeStarted = true;
         try
         {
-            await ComposeAsync("up", "-d", "--wait", "--wait-timeout", "60");
+            await ComposeAsync("up", "-d", "--wait", "--wait-timeout", "60", "postgres");
             string address = await ComposeAsync("port", "postgres", "5432");
             port = int.Parse(address.Trim().Split(':')[^1]);
             await using var admin = await OpenAsync(new NpgsqlConnection(ConnectionString("postgres")));

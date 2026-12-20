@@ -1,4 +1,18 @@
 services:
+  api:
+    build: .
+    environment:
+      ConnectionStrings__Bookings: "Host=postgres;Database=nvkdrive;Username=nvkdrive;Password=nvkdrive-dev"
+      Jwt__Issuer: "${NVKDRIVE_JWT_ISSUER:-nvkdrive-local}"
+      Jwt__Audience: "${NVKDRIVE_JWT_AUDIENCE:-nvkdrive-local}"
+      Jwt__SigningKey: "${NVKDRIVE_JWT_SIGNING_KEY:-}"
+      Bookings__SeedDemoTrip: "${NVKDRIVE_SEED_DEMO_TRIP:-false}"
+    ports:
+      - "127.0.0.1:${NVKDRIVE_API_PORT:-5080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   postgres:
     image: postgres:17
     environment:
