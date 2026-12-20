@@ -1,4 +1,5 @@
 bin/
+.env
 obj/
 TestResults/
 /tests/NVKDrive.Core.Tests/coverage.cobertura.xml
